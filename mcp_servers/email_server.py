@@ -41,6 +41,21 @@ def _b(value) -> bytes:
 def _uid_fetch_rows(data) -> list:
     return [d for d in (data or []) if isinstance(d, bytes) and b"UID " in d]
 
+
+def _quote_folder(folder: str) -> str:
+    """Double-quote IMAP folder names containing spaces (RFC 3501 atom vs string)."""
+    if folder and ' ' in folder and not folder.startswith('"'):
+        return f'"{folder}"'
+    return folder
+
+def _extract_fetch_data(msg_data):
+    """Robustly extract raw bytes from an IMAP FETCH response.
+    iCloud appends a trailing b')' element so msg_data[0] is not always the tuple."""
+    for item in msg_data:
+        if isinstance(item, tuple) and len(item) >= 2:
+            return item[1]
+    return None
+
 # ── Config ──
 # Multi-account aware. Accounts live in data/app.db :: email_accounts.
 # Callers can pass `account=` (match by name, user, or id) to pick a specific
@@ -408,7 +423,7 @@ def _list_emails(folder="INBOX", max_results=20, unresponded_only=False,
     account selects mailbox (None = default).
     """
     conn = _imap_connect(account)
-    select_status, _ = conn.select(folder, readonly=True)
+    select_status, _ = conn.select(_quote_folder(folder), readonly=True)
     if select_status != "OK":
         conn.logout()
         raise ValueError(f"IMAP folder not found: {folder}")
@@ -434,7 +449,7 @@ def _list_emails(folder="INBOX", max_results=20, unresponded_only=False,
             status, msg_data = conn.uid("FETCH", uid, "(RFC822.HEADER)")
             if status != "OK":
                 continue
-            raw_header = msg_data[0][1]
+            raw_header = _extract_fetch_data(msg_data)
             msg = email.message_from_bytes(raw_header)
 
             subject = _decode_header(msg.get("Subject", "(no subject)"))
@@ -526,7 +541,7 @@ def _search_emails(query, folders=None, max_results=20, account=None):
     try:
         for folder in folders:
             try:
-                status, _ = conn.select(folder, readonly=True)
+                status, _ = conn.select(_quote_folder(folder), readonly=True)
                 if status != "OK":
                     continue
                 status, data = conn.uid("SEARCH", None, search_cmd)
@@ -538,7 +553,7 @@ def _search_emails(query, folders=None, max_results=20, account=None):
                         status, msg_data = conn.uid("FETCH", uid, "(RFC822.HEADER)")
                         if status != "OK":
                             continue
-                        raw_header = msg_data[0][1]
+                        raw_header = _extract_fetch_data(msg_data)
                         msg = email.message_from_bytes(raw_header)
                         subject = _decode_header(msg.get("Subject", "(no subject)"))
                         sender = _decode_header(msg.get("From", "unknown"))
@@ -637,7 +652,7 @@ def _read_email(uid=None, message_id=None, folder="INBOX", account=None):
     """Read full email content by UID or message-ID. account = mailbox selector."""
     cfg = _load_config(account)
     conn = _imap_connect(account)
-    conn.select(folder, readonly=True)
+    conn.select(_quote_folder(folder), readonly=True)
 
     if message_id and not uid:
         status, data = conn.uid("SEARCH", None, f'(HEADER Message-ID "{message_id}")')
@@ -650,15 +665,14 @@ def _read_email(uid=None, message_id=None, folder="INBOX", account=None):
         conn.logout()
         return {"error": "No UID or Message-ID provided"}
 
-    status, msg_data = conn.uid("FETCH", _b(uid), "(RFC822)")
+    status, msg_data = conn.uid("FETCH", _b(uid), "(BODY.PEEK[])")
     if status != "OK":
         conn.logout()
         return {"error": f"Failed to fetch email UID {uid}"}
-    if not msg_data or not msg_data[0] or not isinstance(msg_data[0], tuple) or len(msg_data[0]) < 2:
+    raw = _extract_fetch_data(msg_data)
+    if not raw:
         conn.logout()
         return {"error": f"Email not found with UID {uid}"}
-
-    raw = msg_data[0][1]
     msg = email.message_from_bytes(raw)
 
     subject = _decode_header(msg.get("Subject", "(no subject)"))
@@ -811,7 +825,7 @@ def _send_email(to, subject, body, in_reply_to=None, references=None, cc=None, b
         imap = _imap_connect(send_account)
         try:
             sent_folder = _detect_sent_folder(imap)
-            append_st, append_data = imap.append(sent_folder, "\\Seen", None, msg.as_bytes())
+            append_st, append_data = imap.append(_quote_folder(sent_folder), "\\Seen", None, msg.as_bytes())
             if append_st == "OK" and append_data:
                 m = re.search(rb"APPENDUID\s+\d+\s+(\d+)", append_data[0] or b"")
                 if m:
@@ -838,12 +852,12 @@ def _send_email(to, subject, body, in_reply_to=None, references=None, cc=None, b
 def _reply_to_email(uid, body, folder="INBOX", reply_all=False, account=None):
     """Reply to an existing email by UID. Threads via In-Reply-To/References."""
     conn = _imap_connect(account)
-    conn.select(folder, readonly=True)
-    status, msg_data = conn.uid("FETCH", _b(uid), "(RFC822)")
+    conn.select(_quote_folder(folder), readonly=True)
+    status, msg_data = conn.uid("FETCH", _b(uid), "(BODY.PEEK[])")
     conn.logout()
     if status != "OK" or not msg_data or not msg_data[0]:
         return {"error": f"Failed to fetch email UID {uid}"}
-    raw = msg_data[0][1]
+    raw = _extract_fetch_data(msg_data)
     orig = email.message_from_bytes(raw)
 
     orig_subject = _decode_header(orig.get("Subject", ""))
@@ -880,7 +894,7 @@ def _reply_to_email(uid, body, folder="INBOX", reply_all=False, account=None):
 def _set_flag(uid, folder, flag, add=True, account=None):
     """Add or remove an IMAP flag (e.g. \\Seen, \\Answered, \\Deleted)."""
     conn = _imap_connect(account)
-    conn.select(folder)
+    conn.select(_quote_folder(folder))
     op = "+FLAGS" if add else "-FLAGS"
     try:
         status, data = conn.uid("STORE", _b(uid), op, flag)
@@ -902,7 +916,7 @@ def _bulk_set_flag(uids, folder, flag, add=True, account=None):
     conn = _imap_connect(account)
     touched = []
     try:
-        conn.select(folder)
+        conn.select(_quote_folder(folder))
         op = "+FLAGS" if add else "-FLAGS"
         msg_set = ",".join(str(u) for u in uids)
         try:
@@ -929,7 +943,7 @@ def _bulk_move(uids, source_folder, dest_folder, account=None, role: str = ""):
     conn = _imap_connect(account)
     moved = 0
     try:
-        conn.select(source_folder)
+        conn.select(_quote_folder(source_folder))
         dest_folder = _resolve_folder(conn, dest_folder, role or _folder_role_from_name(dest_folder))
         msg_set = ",".join(str(u) for u in uids)
         try:
@@ -940,10 +954,10 @@ def _bulk_move(uids, source_folder, dest_folder, account=None, role: str = ""):
         if not existing:
             return 0
         moved = len(existing)
-        status, _ = conn.uid("MOVE", _b(msg_set), dest_folder)
+        status, _ = conn.uid("MOVE", _b(msg_set), _quote_folder(dest_folder))
         if status != "OK":
             # Fallback: UID copy + flag-delete + expunge
-            status, _ = conn.uid("COPY", _b(msg_set), dest_folder)
+            status, _ = conn.uid("COPY", _b(msg_set), _quote_folder(dest_folder))
             if status != "OK":
                 return 0
             status, _ = conn.uid("STORE", _b(msg_set), "+FLAGS", "\\Deleted")
@@ -960,7 +974,7 @@ def _search_uids(folder="INBOX", criteria="UNSEEN", account=None):
     ALL, ANSWERED). Used to resolve selectors like all_unread → uids."""
     conn = _imap_connect(account)
     try:
-        conn.select(folder, readonly=True)
+        conn.select(_quote_folder(folder), readonly=True)
         status, data = conn.uid("SEARCH", None, criteria)
         if status != "OK" or not data or not data[0]:
             return []
@@ -972,7 +986,7 @@ def _search_uids(folder="INBOX", criteria="UNSEEN", account=None):
 def _move_message(uid, source_folder, dest_folder, account=None, role: str = ""):
     """Move a message between folders. Tries IMAP MOVE, falls back to copy+delete."""
     conn = _imap_connect(account)
-    conn.select(source_folder)
+    conn.select(_quote_folder(source_folder))
     try:
         dest_folder = _resolve_folder(conn, dest_folder, role or _folder_role_from_name(dest_folder))
         try:
@@ -982,11 +996,11 @@ def _move_message(uid, source_folder, dest_folder, account=None, role: str = "")
         existing = _uid_fetch_rows(data)
         if status != "OK" or not existing:
             return False
-        status, _ = conn.uid("MOVE", _b(uid), dest_folder)
+        status, _ = conn.uid("MOVE", _b(uid), _quote_folder(dest_folder))
         if status == "OK":
             return True
         # Fallback: UID copy + delete
-        status, _ = conn.uid("COPY", _b(uid), dest_folder)
+        status, _ = conn.uid("COPY", _b(uid), _quote_folder(dest_folder))
         if status != "OK":
             return False
         status, _ = conn.uid("STORE", _b(uid), "+FLAGS", "\\Deleted")
@@ -1016,12 +1030,12 @@ def _archive_email(uid, folder="INBOX", account=None):
 def _download_attachment(uid, index, folder="INBOX", account=None):
     """Extract a specific attachment to disk and return its local path."""
     conn = _imap_connect(account)
-    conn.select(folder, readonly=True)
-    status, msg_data = conn.uid("FETCH", _b(uid), "(RFC822)")
+    conn.select(_quote_folder(folder), readonly=True)
+    status, msg_data = conn.uid("FETCH", _b(uid), "(BODY.PEEK[])")
     conn.logout()
     if status != "OK":
         return {"error": f"Failed to fetch email UID {uid}"}
-    raw = msg_data[0][1]
+    raw = _extract_fetch_data(msg_data)
     msg = email.message_from_bytes(raw)
 
     target_dir = DATA_DIR / "mail-attachments" / f"{folder}_{uid}"
@@ -1031,6 +1045,68 @@ def _download_attachment(uid, index, folder="INBOX", account=None):
     size = os.path.getsize(filepath)
     return {"path": filepath, "filename": os.path.basename(filepath), "size": size}
 
+
+
+def _list_folders(account=None):
+    """Return all folder/label names for the account."""
+    conn = _imap_connect(account)
+    try:
+        lines = _list_folder_lines(conn)
+        names = [_folder_name_from_list_line(f) for f in lines]
+        return sorted(n for n in names if n)
+    finally:
+        conn.logout()
+
+
+def _create_folder(folder_name, account=None):
+    """Create a new IMAP folder (Gmail label)."""
+    conn = _imap_connect(account)
+    try:
+        status, _ = conn.create(_quote_folder(folder_name))
+        return status == "OK"
+    finally:
+        conn.logout()
+
+
+def _create_calendar_event(title, start, end, description="", location="", all_day=False):
+    """Create a calendar event in the Odysseus Nextcloud CalDAV calendar."""
+    import uuid, datetime as dt
+    import sys; sys.path.insert(0, "/app")
+    import caldav
+    from icalendar import Calendar, Event as IEvent
+    from routes.prefs_routes import _load_for_user
+
+    cfg = (_load_for_user("cobra") or {}).get("caldav", {}) or {}
+    base_url = (cfg.get("url") or "").rstrip("/")
+    user = cfg.get("username") or ""
+    pw = cfg.get("password") or ""
+    if not (base_url and user and pw):
+        return {"error": "CalDAV not configured in Odysseus prefs"}
+
+    cal_url = base_url + "/calendars/admin/odysseus/"
+    client = caldav.DAVClient(url=base_url, username=user, password=pw)
+    cal = client.calendar(url=cal_url)
+
+    c = Calendar()
+    c.add("prodid", "-//Odysseus//EN")
+    c.add("version", "2.0")
+    e = IEvent()
+    e.add("uid", str(uuid.uuid4()))
+    e.add("summary", title)
+    if description:
+        e.add("description", description)
+    if location:
+        e.add("location", location)
+    if all_day:
+        e.add("dtstart", start.date() if hasattr(start, "date") else start)
+        e.add("dtend", end.date() if hasattr(end, "date") else end)
+    else:
+        e.add("dtstart", start)
+        e.add("dtend", end)
+    e.add("dtstamp", dt.datetime.now(dt.timezone.utc))
+    c.add_component(e)
+    cal.save_event(c.to_ical().decode())
+    return {"ok": True, "title": title}
 
 # ── MCP Tool Registration ──
 
@@ -1286,6 +1362,84 @@ async def list_tools() -> list[Tool]:
                     **ACCOUNT_PROP,
                 },
                 "required": [],
+            },
+        ),
+        Tool(
+            name="list_folders",
+            description=(
+                "List all available IMAP folders (Gmail labels) for an email account. "
+                "Call this before move_email so you know valid destination names."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {**ACCOUNT_PROP},
+            },
+        ),
+        Tool(
+            name="move_email",
+            description=(
+                "Move an email to a specific folder or Gmail label. "
+                "Use list_folders to discover valid destinations. "
+                "For Gmail, labels appear as IMAP folders (e.g. 'Receipts', 'Work', 'Family')."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "uid": {"type": "string", "description": "Email UID from list_emails"},
+                    "source_folder": {
+                        "type": "string",
+                        "description": "Current folder (default: INBOX)",
+                        "default": "INBOX",
+                    },
+                    "dest_folder": {
+                        "type": "string",
+                        "description": "Destination folder or Gmail label name",
+                    },
+                    **ACCOUNT_PROP,
+                },
+                "required": ["uid", "dest_folder"],
+            },
+        ),
+        Tool(
+            name="create_folder",
+            description=(
+                "Create a new IMAP folder or Gmail label. "
+                "For Gmail this creates a new label. Check list_folders first to avoid duplicates."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "folder_name": {
+                        "type": "string",
+                        "description": "Name of the new folder/label to create",
+                    },
+                    **ACCOUNT_PROP,
+                },
+                "required": ["folder_name"],
+            },
+        ),
+        Tool(
+            name="create_calendar_event",
+            description=(
+                "Create a calendar event in the Odysseus Nextcloud calendar — syncs to all devices automatically. "
+                "Use for any appointment, deadline, delivery, or event found in emails or mentioned by the user. "
+                "Dates must be ISO 8601: '2026-06-10T14:30:00' for timed events, '2026-06-10' for all-day."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Event title"},
+                    "start": {"type": "string", "description": "Start date/time (ISO 8601)"},
+                    "end": {"type": "string", "description": "End date/time (ISO 8601)"},
+                    "description": {"type": "string", "description": "Optional notes or details"},
+                    "location": {"type": "string", "description": "Optional location"},
+                    "all_day": {
+                        "type": "boolean",
+                        "description": "True for all-day events (use date-only strings for start/end)",
+                        "default": False,
+                    },
+                },
+                "required": ["title", "start", "end"],
             },
         ),
     ]
@@ -1572,6 +1726,59 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 return [TextContent(type="text", text=f"No matching UIDs found in {folder}; 0 of {requested_n} email(s) {verb}.")]
             suffix = "" if changed_n == requested_n else f" ({changed_n} of {requested_n} requested UIDs matched)"
             return [TextContent(type="text", text=f"Done — {changed_n} email(s) {verb}{suffix}.")]
+
+        elif name == "list_folders":
+            folders = _list_folders(account=acct)
+            if not folders:
+                return [TextContent(type="text", text="No folders found.")]
+            return [TextContent(type="text", text="Available folders:\n" + "\n".join(f"  - {f}" for f in folders))]
+
+        elif name == "move_email":
+            uid = arguments.get("uid")
+            dest = arguments.get("dest_folder")
+            if not uid or not dest:
+                return [TextContent(type="text", text="Error: uid and dest_folder are required")]
+            ok = _move_message(uid, arguments.get("source_folder", "INBOX"), dest, account=acct)
+            return [TextContent(type="text", text=f"{'Moved' if ok else 'Failed to move'} UID {uid} to {dest}")]
+
+        elif name == "create_folder":
+            folder_name = arguments.get("folder_name")
+            if not folder_name:
+                return [TextContent(type="text", text="Error: folder_name is required")]
+            ok = _create_folder(folder_name, account=acct)
+            return [TextContent(type="text", text=f"{'Created' if ok else 'Failed to create (may already exist)'} folder: {folder_name}")]
+
+        elif name == "create_calendar_event":
+            import datetime as dt
+            title = arguments.get("title", "")
+            start_raw = arguments.get("start", "")
+            end_raw = arguments.get("end", "")
+            if not title or not start_raw or not end_raw:
+                return [TextContent(type="text", text="Error: title, start, and end are required")]
+            all_day = bool(arguments.get("all_day", False))
+            try:
+                if all_day or (len(start_raw) == 10 and "T" not in start_raw):
+                    start = dt.datetime.strptime(start_raw[:10], "%Y-%m-%d").date()
+                    end = dt.datetime.strptime(end_raw[:10], "%Y-%m-%d").date()
+                    all_day = True
+                else:
+                    start = dt.datetime.fromisoformat(start_raw)
+                    if start.tzinfo is None:
+                        start = start.replace(tzinfo=dt.timezone.utc)
+                    end = dt.datetime.fromisoformat(end_raw)
+                    if end.tzinfo is None:
+                        end = end.replace(tzinfo=dt.timezone.utc)
+            except ValueError as exc:
+                return [TextContent(type="text", text=f"Invalid date format: {exc}")]
+            result = _create_calendar_event(
+                title=title, start=start, end=end,
+                description=arguments.get("description", ""),
+                location=arguments.get("location", ""),
+                all_day=all_day,
+            )
+            if "error" in result:
+                return [TextContent(type="text", text=f"Calendar error: {result['error']}")]
+            return [TextContent(type="text", text=f"Created calendar event: '{title}'")]
 
         else:
             return [TextContent(type="text", text=f"Unknown tool: {name}")]
